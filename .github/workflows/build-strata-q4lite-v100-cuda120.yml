@@ -66,11 +66,14 @@ jobs:
           # Never executed on Volta (sm_70) because all callers gate on cc_major >= 9 at runtime.
           $shim = @"
 
+          #ifndef STRATA_CUDA120_LAUNCH_EX_SHIM
+          #define STRATA_CUDA120_LAUNCH_EX_SHIM
           #if defined(__cplusplus) && defined(CUDART_VERSION) && (CUDART_VERSION < 12010)
           template <typename KernelFn, typename... Args>
           static __inline__ cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t*, KernelFn, Args&&...) {
               return cudaErrorNotSupported;
           }
+          #endif
           #endif
           "@
           Add-Content -Path (Join-Path $cudaDir "include\cuda_runtime.h") -Value $shim
