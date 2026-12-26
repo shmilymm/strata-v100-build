@@ -68,8 +68,7 @@ jobs:
 
           #if defined(__cplusplus) && defined(CUDART_VERSION) && (CUDART_VERSION < 12010)
           template <typename KernelFn, typename... Args>
-          static __inline__ cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* config, KernelFn kernel, Args&&... args) {
-              (void)config; (void)kernel; ((void)args, ...);
+          static __inline__ cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t*, KernelFn, Args&&...) {
               return cudaErrorNotSupported;
           }
           #endif
