@@ -1,0 +1,127 @@
+name: Build Strata Glimmer (Muse-Glimmer 1.5 30B, Windows x64 + CUDA 12.0 + V100 sm_70)
+
+on:
+  workflow_dispatch:
+    inputs:
+      strata_ref:
+        description: 'Niko1221/Strata tag (default v0.2.48)'
+        required: false
+        default: 'v0.2.48'
+        type: string
+
+jobs:
+  build-strata-glimmer:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout Niko1221/Strata
+        uses: actions/checkout@v4
+        with:
+          repository: Niko1221/Strata
+          ref: ${{ inputs.strata_ref }}
+          path: Strata
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Install CUDA Toolkit 12.0.1 & Apply CUDA 12.0 sm_70 Shims
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cudaDir = "C:\cuda-12.0"
+          $tmpDir  = "C:\cuda-tmp"
+          New-Item -ItemType Directory -Force -Path $cudaDir, $tmpDir | Out-Null
+          $urls = @(
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.0.146-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.0.2.224-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.0.140-archive.zip"
+          )
+          foreach ($url in $urls) {
+            $file = Join-Path $tmpDir (Split-Path $url -Leaf)
+            curl.exe -fsSL -o $file $url
+            if ($LASTEXITCODE -ne 0) { throw "Download failed: $url" }
+            7z x -y "-o$tmpDir" $file | Out-Null
+          }
+          Get-ChildItem -Path $tmpDir -Directory -Filter "*-archive" | ForEach-Object {
+            Copy-Item -Path (Join-Path $_.FullName "*") -Destination $cudaDir -Recurse -Force
+          }
+          Remove-Item -Path $tmpDir -Recurse -Force
+
+          # 1) cudaLaunchKernelEx shim for CUDA 12.0
+          $shim1 = @"
+
+          #ifndef STRATA_CUDA120_LAUNCH_EX_SHIM
+          #define STRATA_CUDA120_LAUNCH_EX_SHIM
+          #if defined(__cplusplus) && defined(CUDART_VERSION) && (CUDART_VERSION < 12010)
+          template <typename KernelFn, typename... Args>
+          static __inline__ cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t*, KernelFn, Args&&...) {
+              return cudaErrorNotSupported;
+          }
+          #endif
+          #endif
+          "@
+          Add-Content -Path (Join-Path $cudaDir "include\cuda_runtime.h") -Value $shim1
+
+          # 2) sm_70 BF16 __ldg & __bfloat1622float2 shims for CUDA 12.0 (bit-exact IEEE-754 BF16->FP32)
+          $shim2 = @"
+
+          #ifndef STRATA_CUDA120_BF16_SM70_SHIM
+          #define STRATA_CUDA120_BF16_SM70_SHIM
+          #if defined(__CUDACC__) && defined(CUDART_VERSION) && (CUDART_VERSION < 12010)
+          #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+          static __device__ __forceinline__ __nv_bfloat16 __ldg(const __nv_bfloat16* ptr) {
+              unsigned short raw = __ldg(reinterpret_cast<const unsigned short*>(ptr));
+              return *reinterpret_cast<const __nv_bfloat16*>(&raw);
+          }
+          static __device__ __forceinline__ float2 __bfloat1622float2(const __nv_bfloat162 a) {
+              unsigned int raw = *reinterpret_cast<const unsigned int*>(&a);
+              float2 out;
+              out.x = __uint_as_float((raw & 0xFFFFu) << 16);
+              out.y = __uint_as_float(raw & 0xFFFF0000u);
+              return out;
+          }
+          #endif
+          #endif
+          #endif
+          "@
+          Add-Content -Path (Join-Path $cudaDir "include\cuda_bf16.hpp") -Value $shim2
+
+          "$cudaDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build strata-glimmer (Muse-Glimmer 1.5 30B, CUDA 12.0 + sm_70)
+        shell: cmd
+        env:
+          NVCC_PREPEND_FLAGS: "-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          CUDAFLAGS: "-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+        run: |
+          choco install ninja -y
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          cmake -G Ninja -S Strata/engine/src/glimmer -B build-glimmer ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DSTRATA_ENABLE_CUDA=ON ^
+            -DSTRATA_BUILD_TESTS=OFF ^
+            -DSTRATA_PORTABLE=ON ^
+            -DSTRATA_EXPERIMENTAL_SM60=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES="70-real;70-virtual" ^
+            -DCMAKE_CUDA_COMPILER="C:/cuda-12.0/bin/nvcc.exe" ^
+            -DCUDAToolkit_ROOT="C:/cuda-12.0" ^
+            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          if errorlevel 1 exit /b 1
+          cmake --build build-glimmer -j 3 --target strata-glimmer
+          if errorlevel 1 exit /b 1
+          mkdir dist
+          for /r build-glimmer %%F in (strata-glimmer.exe) do copy "%%F" dist\strata-glimmer.exe
+          dir dist
+
+      - name: Upload strata-glimmer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-glimmer-v0248-win-x64-cuda120-v100
+          path: dist/strata-glimmer.exe
+          retention-days: 30
