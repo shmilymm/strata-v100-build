@@ -1,0 +1,274 @@
+name: Build Strata v0.2.48 Suite (Windows x64 + CUDA 12.0 + V100 sm_70)
+
+on:
+  workflow_dispatch:
+    inputs:
+      strata_ref:
+        description: 'Niko1221/Strata tag or branch (default v0.2.48)'
+        required: false
+        default: 'v0.2.48'
+        type: string
+
+jobs:
+  build-strata-vision:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout Niko1221/Strata
+        uses: actions/checkout@v4
+        with:
+          repository: Niko1221/Strata
+          ref: ${{ inputs.strata_ref }}
+          path: Strata
+          fetch-depth: 1
+
+      - name: Install CUDA Toolkit 12.0.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cudaDir = "C:\cuda-12.0"
+          $tmpDir  = "C:\cuda-tmp"
+          New-Item -ItemType Directory -Force -Path $cudaDir, $tmpDir | Out-Null
+          $urls = @(
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.0.146-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.0.2.224-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.0.140-archive.zip"
+          )
+          foreach ($url in $urls) {
+            $file = Join-Path $tmpDir (Split-Path $url -Leaf)
+            curl.exe -fsSL -o $file $url
+            if ($LASTEXITCODE -ne 0) { throw "Download failed: $url" }
+            7z x -y "-o$tmpDir" $file | Out-Null
+          }
+          Get-ChildItem -Path $tmpDir -Directory -Filter "*-archive" | ForEach-Object {
+            Copy-Item -Path (Join-Path $_.FullName "*") -Destination $cudaDir -Recurse -Force
+          }
+          Remove-Item -Path $tmpDir -Recurse -Force
+          "$cudaDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Ninja & Build strata-vision (CUDA 12.0 + sm_70)
+        shell: cmd
+        env:
+          NVCC_PREPEND_FLAGS: "-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          CUDAFLAGS: "-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+        run: |
+          choco install ninja -y
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          cmake -G Ninja -S Strata/terminal/tools/vision -B build-vision ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DSTRATA_VISION_CUDA=ON ^
+            -DSTRATA_PORTABLE=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES="70-real;70-virtual" ^
+            -DCMAKE_CUDA_COMPILER="C:/cuda-12.0/bin/nvcc.exe" ^
+            -DCUDAToolkit_ROOT="C:/cuda-12.0" ^
+            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          if errorlevel 1 exit /b 1
+          cmake --build build-vision -j 4 --target strata-vision
+          if errorlevel 1 exit /b 1
+          dir build-vision\bin
+
+      - name: Upload strata-vision artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-vision-v0248-win-x64-cuda120-v100
+          path: build-vision/bin/strata-vision.exe
+          retention-days: 30
+
+  build-strata-q4lite:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout Niko1221/Strata
+        uses: actions/checkout@v4
+        with:
+          repository: Niko1221/Strata
+          ref: ${{ inputs.strata_ref }}
+          path: Strata
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Install CUDA Toolkit 12.0.1 & Apply CUDA 12.0 Compat Shims
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cudaDir = "C:\cuda-12.0"
+          $tmpDir  = "C:\cuda-tmp"
+          New-Item -ItemType Directory -Force -Path $cudaDir, $tmpDir | Out-Null
+          $urls = @(
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.0.146-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.0.2.224-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.0.140-archive.zip"
+          )
+          foreach ($url in $urls) {
+            $file = Join-Path $tmpDir (Split-Path $url -Leaf)
+            curl.exe -fsSL -o $file $url
+            if ($LASTEXITCODE -ne 0) { throw "Download failed: $url" }
+            7z x -y "-o$tmpDir" $file | Out-Null
+          }
+          Get-ChildItem -Path $tmpDir -Directory -Filter "*-archive" | ForEach-Object {
+            Copy-Item -Path (Join-Path $_.FullName "*") -Destination $cudaDir -Recurse -Force
+          }
+          Remove-Item -Path $tmpDir -Recurse -Force
+
+          $shim = @"
+
+          #ifndef STRATA_CUDA120_LAUNCH_EX_SHIM
+          #define STRATA_CUDA120_LAUNCH_EX_SHIM
+          #if defined(__cplusplus) && defined(CUDART_VERSION) && (CUDART_VERSION < 12010)
+          template <typename KernelFn, typename... Args>
+          static __inline__ cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t*, KernelFn, Args&&...) {
+              return cudaErrorNotSupported;
+          }
+          #endif
+          #endif
+          "@
+          Add-Content -Path (Join-Path $cudaDir "include\cuda_runtime.h") -Value $shim
+
+          $bf16 = "Strata\engine\src\backends\cuda\native_bf16.cuh"
+          if (Test-Path $bf16) {
+            $t = ([System.IO.File]::ReadAllText($bf16)) -replace "`r`n", "`n"
+            $old = "__device__ __forceinline__ uint16_t write_bf16(float x) {`n#if defined(__HIPCC__)"
+            $new = "__device__ __forceinline__ uint16_t write_bf16(float x) {`n#if defined(__HIPCC__) || !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 800)"
+            if ($t.Contains($old)) {
+              [System.IO.File]::WriteAllText($bf16, $t.Replace($old, $new))
+            }
+          }
+
+          "$cudaDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build strata-q4_lite (v0.2.48, CUDA 12.0 + sm_70)
+        shell: cmd
+        env:
+          NVCC_PREPEND_FLAGS: "-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          CUDAFLAGS: "-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+        run: |
+          choco install ninja -y
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          cmake -G Ninja -S Strata/engine -B build ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DSTRATA_ENABLE_CUDA=ON ^
+            -DSTRATA_BUILD_TESTS=OFF ^
+            -DSTRATA_NATIVE_EXPERTS=ON ^
+            -DSTRATA_PORTABLE=ON ^
+            -DSTRATA_EXPERIMENTAL_SM60=ON ^
+            -DSTRATA_GEOMETRY=q4_lite ^
+            -DCMAKE_CUDA_ARCHITECTURES="70-real;70-virtual" ^
+            -DCMAKE_CUDA_COMPILER="C:/cuda-12.0/bin/nvcc.exe" ^
+            -DCUDAToolkit_ROOT="C:/cuda-12.0" ^
+            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          if errorlevel 1 exit /b 1
+          cmake --build build -j 3 --target strata
+          if errorlevel 1 exit /b 1
+          mkdir dist
+          if exist build\strata.exe copy build\strata.exe dist\strata-q4_lite.exe
+          if exist build\bin\strata.exe copy build\bin\strata.exe dist\strata-q4_lite.exe
+          if exist build\bin\Release\strata.exe copy build\bin\Release\strata.exe dist\strata-q4_lite.exe
+          dir dist
+
+      - name: Upload strata-q4_lite artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-q4_lite-v0248-win-x64-cuda120-v100
+          path: dist/strata-q4_lite.exe
+          retention-days: 30
+
+  build-strata-glimmer:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout Niko1221/Strata
+        uses: actions/checkout@v4
+        with:
+          repository: Niko1221/Strata
+          ref: ${{ inputs.strata_ref }}
+          path: Strata
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Install CUDA Toolkit 12.0.1 & Apply CUDA 12.0 Compat Shim
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cudaDir = "C:\cuda-12.0"
+          $tmpDir  = "C:\cuda-tmp"
+          New-Item -ItemType Directory -Force -Path $cudaDir, $tmpDir | Out-Null
+          $urls = @(
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.0.146-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.0.2.224-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.0.140-archive.zip",
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.0.140-archive.zip"
+          )
+          foreach ($url in $urls) {
+            $file = Join-Path $tmpDir (Split-Path $url -Leaf)
+            curl.exe -fsSL -o $file $url
+            if ($LASTEXITCODE -ne 0) { throw "Download failed: $url" }
+            7z x -y "-o$tmpDir" $file | Out-Null
+          }
+          Get-ChildItem -Path $tmpDir -Directory -Filter "*-archive" | ForEach-Object {
+            Copy-Item -Path (Join-Path $_.FullName "*") -Destination $cudaDir -Recurse -Force
+          }
+          Remove-Item -Path $tmpDir -Recurse -Force
+
+          $shim = @"
+
+          #ifndef STRATA_CUDA120_LAUNCH_EX_SHIM
+          #define STRATA_CUDA120_LAUNCH_EX_SHIM
+          #if defined(__cplusplus) && defined(CUDART_VERSION) && (CUDART_VERSION < 12010)
+          template <typename KernelFn, typename... Args>
+          static __inline__ cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t*, KernelFn, Args&&...) {
+              return cudaErrorNotSupported;
+          }
+          #endif
+          #endif
+          "@
+          Add-Content -Path (Join-Path $cudaDir "include\cuda_runtime.h") -Value $shim
+
+          "$cudaDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build strata-glimmer (Muse-Glimmer 1.5 30B, CUDA 12.0 + sm_70)
+        shell: cmd
+        env:
+          NVCC_PREPEND_FLAGS: "-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          CUDAFLAGS: "-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+        run: |
+          choco install ninja -y
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          cmake -G Ninja -S Strata/engine/src/glimmer -B build-glimmer ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DSTRATA_ENABLE_CUDA=ON ^
+            -DSTRATA_BUILD_TESTS=OFF ^
+            -DSTRATA_PORTABLE=ON ^
+            -DSTRATA_EXPERIMENTAL_SM60=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES="70-real;70-virtual" ^
+            -DCMAKE_CUDA_COMPILER="C:/cuda-12.0/bin/nvcc.exe" ^
+            -DCUDAToolkit_ROOT="C:/cuda-12.0" ^
+            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          if errorlevel 1 exit /b 1
+          cmake --build build-glimmer -j 3 --target strata-glimmer
+          if errorlevel 1 exit /b 1
+          mkdir dist
+          for /r build-glimmer %%F in (strata-glimmer.exe) do copy "%%F" dist\strata-glimmer.exe
+          dir dist
+
+      - name: Upload strata-glimmer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-glimmer-v0248-win-x64-cuda120-v100
+          path: dist/strata-glimmer.exe
+          retention-days: 30
