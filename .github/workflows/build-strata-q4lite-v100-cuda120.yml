@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       strata_ref:
-        description: 'Niko1221/Strata 分支或 Release 标签（默认 v0.2.44）'
+        description: 'Niko1221/Strata 分支或 Release 标签（默认 v0.2.48）'
         required: false
-        default: 'v0.2.44'
+        default: 'v0.2.48'
         type: string
       geometry:
         description: 'STRATA_GEOMETRY 模型形状（默认 q4_lite = Qwen4-35B-A3B）'
@@ -28,7 +28,7 @@ jobs:
           fetch-depth: 1
           submodules: recursive
 
-      - name: Install CUDA Toolkit 12.0.1 & Add CUDA 12.0 sm_90+ Launch Shim
+      - name: Install CUDA Toolkit 12.0.1 & Apply CUDA 12.0 sm_70 Shims
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -49,22 +49,17 @@ jobs:
 
           foreach ($url in $urls) {
             $file = Join-Path $tmpDir (Split-Path $url -Leaf)
-            Write-Host "Downloading $url ..."
             curl.exe -fsSL -o $file $url
             if ($LASTEXITCODE -ne 0) { throw "Download failed: $url" }
             7z x -y "-o$tmpDir" $file | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "Extract failed: $file" }
           }
-
           Get-ChildItem -Path $tmpDir -Directory -Filter "*-archive" | ForEach-Object {
             Copy-Item -Path (Join-Path $_.FullName "*") -Destination $cudaDir -Recurse -Force
           }
-
           Remove-Item -Path $tmpDir -Recurse -Force
 
-          # Append CUDA 12.0 compat shim for sm_90+ cudaLaunchKernelEx template (added in CUDA 12.1).
-          # Never executed on Volta (sm_70) because all callers gate on cc_major >= 9 at runtime.
-          $shim = @"
+          # 1) cudaLaunchKernelEx shim for CUDA 12.0
+          $shim1 = @"
 
           #ifndef STRATA_CUDA120_LAUNCH_EX_SHIM
           #define STRATA_CUDA120_LAUNCH_EX_SHIM
@@ -76,10 +71,38 @@ jobs:
           #endif
           #endif
           "@
-          Add-Content -Path (Join-Path $cudaDir "include\cuda_runtime.h") -Value $shim
+          Add-Content -Path (Join-Path $cudaDir "include\cuda_runtime.h") -Value $shim1
 
-          # Patch native_bf16.cuh: in CUDA 12.0, __bfloat16_as_ushort is only defined for __CUDA_ARCH__ >= 800.
-          # Use the existing bit-exact software FP32->BF16 RNE fallback on Volta (sm_70).
+          # 2) Universal sm_70 BF16 intrinsics shim for CUDA 12.0 (covers native_bf16.cuh + tp2_prefill_q4.cu)
+          $shim2 = @"
+
+          #ifndef STRATA_CUDA120_BF16_SM70_SHIM
+          #define STRATA_CUDA120_BF16_SM70_SHIM
+          #if defined(__CUDACC__) && defined(CUDART_VERSION) && (CUDART_VERSION < 12010)
+          #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+          static __device__ __forceinline__ unsigned short __bfloat16_as_ushort(const __nv_bfloat16 h) {
+              return *reinterpret_cast<const unsigned short*>(&h);
+          }
+          static __device__ __forceinline__ __nv_bfloat16 __ushort_as_bfloat16(const unsigned short x) {
+              return *reinterpret_cast<const __nv_bfloat16*>(&x);
+          }
+          static __device__ __forceinline__ __nv_bfloat16 __ldg(const __nv_bfloat16* ptr) {
+              unsigned short raw = __ldg(reinterpret_cast<const unsigned short*>(ptr));
+              return *reinterpret_cast<const __nv_bfloat16*>(&raw);
+          }
+          static __device__ __forceinline__ float2 __bfloat1622float2(const __nv_bfloat162 a) {
+              unsigned int raw = *reinterpret_cast<const unsigned int*>(&a);
+              float2 out;
+              out.x = __uint_as_float((raw & 0xFFFFu) << 16);
+              out.y = __uint_as_float(raw & 0xFFFF0000u);
+              return out;
+          }
+          #endif
+          #endif
+          #endif
+          "@
+          Add-Content -Path (Join-Path $cudaDir "include\cuda_bf16.hpp") -Value $shim2
+
           $bf16 = "Strata\engine\src\backends\cuda\native_bf16.cuh"
           if (Test-Path $bf16) {
             $t = ([System.IO.File]::ReadAllText($bf16)) -replace "`r`n", "`n"
@@ -87,7 +110,6 @@ jobs:
             $new = "__device__ __forceinline__ uint16_t write_bf16(float x) {`n#if defined(__HIPCC__) || !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 800)"
             if ($t.Contains($old)) {
               [System.IO.File]::WriteAllText($bf16, $t.Replace($old, $new))
-              Write-Host "Patched native_bf16.cuh for sm_70 + CUDA 12.0."
             }
           }
 
@@ -126,38 +148,18 @@ jobs:
             -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
           if errorlevel 1 exit /b 1
 
-          set TARGETS=strata
-          cmake --build build --target help | findstr /C:"strata_kq" >nul && set TARGETS=strata strata_kq
-          echo Building targets: %TARGETS%
-
-          cmake --build build -j 3 --target %TARGETS%
+          cmake --build build -j 3 --target strata
           if errorlevel 1 exit /b 1
 
-      - name: Package Lightweight Qwen4 Upgrade Engine (Shares Existing CUDA 12.0 DLLs)
-        shell: pwsh
-        env:
-          STRATA_GEO: ${{ inputs.geometry }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $dist = "dist"
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
-
-          $searchDirs = @("build", "build\bin", "build\bin\Release") | Where-Object { Test-Path $_ }
-          foreach ($d in $searchDirs) {
-            Get-ChildItem -Path $d -Filter "*.exe" -File | Copy-Item -Destination $dist -Force
-            Get-ChildItem -Path $d -Filter "*.dll" -File | Copy-Item -Destination $dist -Force
-          }
-
-          $strataExe = Join-Path $dist "strata.exe"
-          if (-not (Test-Path $strataExe)) { throw "Missing strata.exe!" }
-          Rename-Item -Path $strataExe -NewName "strata-$($env:STRATA_GEO).exe"
-
-          Get-ChildItem $dist | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
-          7z a -tzip "strata-$($env:STRATA_GEO)-win-x64-cuda12.0-v100-sm70.zip" "$dist\*"
+          mkdir dist
+          if exist build\strata.exe copy build\strata.exe dist\strata-%STRATA_GEO%.exe
+          if exist build\bin\strata.exe copy build\bin\strata.exe dist\strata-%STRATA_GEO%.exe
+          if exist build\bin\Release\strata.exe copy build\bin\Release\strata.exe dist\strata-%STRATA_GEO%.exe
+          dir dist
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: strata-q4_lite-win-x64-cuda12.0-v100-sm70
-          path: strata-*-win-x64-cuda12.0-v100-sm70.zip
+          name: strata-q4_lite-v0248-win-x64-cuda120-v100
+          path: dist/strata-*.exe
           retention-days: 30
